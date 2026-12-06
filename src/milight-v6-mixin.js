@@ -26,6 +26,21 @@ function calcChecksum(bytes) {
 //
 
 
+
+// Returns true if `message` is the bridge's answer to the request `request`.
+//   0x20 (session request) -> 0x28 ...
+//   0x80 (command)         -> 0x88 ... with matching sequence number (request[8] / message[6])
+//   0xD0 (keep alive)      -> 0xD8 ...
+function isExpectedResponse(request, message) {
+  if (!message || message.length < 1) return false;
+  switch (request[0]) {
+    case 0x20: return message[0] === 0x28;
+    case 0x80: return message[0] === 0x88 && (message.length < 7 || message[6] === request[8]);
+    case 0xD0: return message[0] === 0xD8;
+    default: return true;
+  }
+}
+
 var milightV6Mixin = function() {
 
   this._createSession = function() {
@@ -42,6 +57,11 @@ var milightV6Mixin = function() {
           // will be appended as part of the _rpc() call. Apparently, the last
           // 5 bytes including the stop byte are not analyzed by the bridge controller
         ]).then(function (response) {
+          // A valid session response starts with 0x28 and carries the session id at bytes 19/20.
+          // Anything else must not replace the session.
+          if (!Array.isArray(response) || response[0] !== 0x28 || response.length < 21) {
+            throw new Error('invalid session response: ' + (Array.isArray(response) ? helper.buffer2hex(response) : response));
+          }
           self._sessionId = response.slice(19, 21);
           helper.debug('Session Id: ' + helper.buffer2hex(self._sessionId));
           return Promise.delay(self.delayBetweenCommands).then(function () {
@@ -61,13 +81,19 @@ var milightV6Mixin = function() {
     }
   };
 
-  this._scheduleSessionUpdate = function() {
+  this._scheduleSessionUpdate = function(delay) {
     this._cancelSessionUpdateTimer();
 
     this._sessionTimeoutObject = setTimeout(function() {
-      this._createSession();
-      this._scheduleSessionUpdate();
-    }.bind(this), this.sessionTimeout);
+      this._createSession()
+        .then(function () {
+          this._scheduleSessionUpdate();
+        }.bind(this))
+        .catch(function (error) {
+          helper.debug('session update failed, retrying soon: ' + error);
+          this._scheduleSessionUpdate(2000);
+        }.bind(this));
+    }.bind(this), delay || this.sessionTimeout);
   };
 
   this._sendByteArray = function (byteArray) {
@@ -126,8 +152,14 @@ var milightV6Mixin = function() {
                   self.clientSocket.removeListener('message', messageHandler);
                   helper.debug('no response timeout');
                   reject(new Error("no response timeout"))
-                }, (byteArray[0] === 0x80)?250:1000);
+                }, (byteArray[0] === 0x80)?500:1000);
                 var messageHandler = function (message, remote) {
+                  if (!isExpectedResponse(byteArray, message)) {
+                    // late or unrelated packet (e.g. ack of a previous command): ignore and keep waiting
+                    helper.debug('ignoring unexpected response: ' + helper.buffer2hex(message));
+                    return;
+                  }
+                  self.clientSocket.removeListener('message', messageHandler);
                   if (timeoutId !== null) {
                     clearTimeout(timeoutId);
                     timeoutId = null;
@@ -140,7 +172,7 @@ var milightV6Mixin = function() {
                     });
                   }
                 };
-                self.clientSocket.once('message', messageHandler);
+                self.clientSocket.on('message', messageHandler);
               }
             }
           );
